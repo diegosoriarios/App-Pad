@@ -26,6 +26,16 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
     @Published var trustedDevices: [TrustedDevice] = []
     @Published var pairingOffer: PairingProtocol.PairingOffer?
 
+    // Packet-rate traffic must not re-render SwiftUI at 60 Hz: published
+    // values are staged here and flushed at most every ~100 ms.
+    private var pendingLatencyMs: Double = 0.0
+    private var pendingPacketCount = 0
+    private var pendingEventDescription: String = "—"
+    private var uiFlushDueAt: TimeInterval = 0
+
+    /// Hot-path frame dumps (60+/s) are off by default; flip for debugging.
+    private let logRxFrames = false
+
     private var centralManager: CBCentralManager!
     private var targetPeripheral: CBPeripheral?
     private let log = Logger(subsystem: "com.diego.AppPad-Mac", category: "BLE")
@@ -286,7 +296,9 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
         }
 
         guard let data = characteristic.value, !data.isEmpty else { return }
-        log.info("[BLE] RX \(data.count, privacy: .public)B: \(data.map { String(format: "%02x", $0) }.joined(), privacy: .public)")
+        if logRxFrames {
+            log.info("[BLE] RX \(data.count, privacy: .public)B: \(data.map { String(format: "%02x", $0) }.joined(), privacy: .public)")
+        }
 
         if inboundCipher != nil {
             handleTrafficFrame(data)
@@ -342,29 +354,29 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
             let dx = Float(bitPattern: UInt32(bytes[7]) | UInt32(bytes[8]) << 8 | UInt32(bytes[9]) << 16 | UInt32(bytes[10]) << 24)
             let dy = Float(bitPattern: UInt32(bytes[11]) | UInt32(bytes[12]) << 8 | UInt32(bytes[13]) << 16 | UInt32(bytes[14]) << 24)
             cursorInjector.moveCursor(dx: dx, dy: dy)
-            lastEventDescription = "Move (\(bytes[2]) finger\(bytes[2] == 1 ? "" : "s")) · \(String(format: "%.1f", dx)), \(String(format: "%.1f", dy))"
+            stageEventDescription("Move (\(bytes[2]) finger\(bytes[2] == 1 ? "" : "s")) · \(String(format: "%.1f", dx)), \(String(format: "%.1f", dy))")
 
         case 0x02: // click
             guard let button = AirPadPacket.Button(rawValue: bytes[2]),
                   let phase = AirPadPacket.Phase(rawValue: bytes[3]) else { return }
             cursorInjector.click(button: button, phase: phase)
-            lastEventDescription = "Click \(button == .left ? "Left" : "Right") \(phase == .press ? "press" : "release")"
+            stageEventDescription("Click \(button == .left ? "Left" : "Right") \(phase == .press ? "press" : "release")")
 
         case 0x03: // scroll
             let dx = Float(bitPattern: UInt32(bytes[7]) | UInt32(bytes[8]) << 8 | UInt32(bytes[9]) << 16 | UInt32(bytes[10]) << 24)
             let dy = Float(bitPattern: UInt32(bytes[11]) | UInt32(bytes[12]) << 8 | UInt32(bytes[13]) << 16 | UInt32(bytes[14]) << 24)
             cursorInjector.scroll(dx: dx, dy: dy)
-            lastEventDescription = "Scroll · \(String(format: "%.1f", dx)), \(String(format: "%.1f", dy))"
+            stageEventDescription("Scroll · \(String(format: "%.1f", dx)), \(String(format: "%.1f", dy))")
 
         case 0x04: // gesture event
             let actionRaw = bytes[2]
             guard let action = GestureAction(rawValue: actionRaw), action != .disabled else {
-                lastEventDescription = "Gesture (unknown action 0x\(String(actionRaw, radix: 16)))"
+                stageEventDescription("Gesture (unknown action 0x\(String(actionRaw, radix: 16)))")
                 return
             }
             cursorInjector.gestureAction(rawCode: actionRaw)
             let mapped = GestureActionMapping.shortcut(for: action) != nil
-            lastEventDescription = "Gesture → \(action.displayName)\(mapped ? "" : " (unmapped)")"
+            stageEventDescription("Gesture → \(action.displayName)\(mapped ? "" : " (unmapped)")")
 
         default:
             break
@@ -379,15 +391,34 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
         if initialAndroidTimestamp == nil || initialMacTime == nil {
             initialAndroidTimestamp = timestampMs
             initialMacTime = nowMacTime
-            packetCount += 1
+            pendingPacketCount += 1
+            flushPublishedIfDue()
             return
         }
 
         let androidElapsedMs = Double(timestampMs &- initialAndroidTimestamp!)
         let macElapsedMs = (nowMacTime - initialMacTime!) * 1000.0
-        let estimatedLatency = max(0.0, macElapsedMs - androidElapsedMs)
+        pendingLatencyMs = max(0.0, macElapsedMs - androidElapsedMs)
+        pendingPacketCount += 1
+        flushPublishedIfDue()
+    }
 
-        lastLatencyMs = estimatedLatency
-        packetCount += 1
+    // MARK: - Published-value throttling
+
+    private func stageEventDescription(_ text: String) {
+        pendingEventDescription = text
+        flushPublishedIfDue()
+    }
+
+    private func flushPublishedIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= uiFlushDueAt else { return }
+        uiFlushDueAt = now + 0.1
+        lastLatencyMs = pendingLatencyMs
+        if pendingPacketCount > 0 {
+            packetCount += pendingPacketCount
+            pendingPacketCount = 0
+        }
+        lastEventDescription = pendingEventDescription
     }
 }

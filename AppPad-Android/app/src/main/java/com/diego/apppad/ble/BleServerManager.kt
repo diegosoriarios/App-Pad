@@ -25,9 +25,14 @@ import com.diego.apppad.pairing.PhoneIdentity
 import com.diego.apppad.pairing.PhonePairingSession
 import com.diego.apppad.pairing.TrustedMac
 import com.diego.apppad.pairing.TrustedMacStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
@@ -42,6 +47,11 @@ import java.util.concurrent.CopyOnWriteArrayList
  *    ready, and always encrypted ([PairingProtocol.TrafficCipher], 36-byte
  *    frames — requires the negotiated MTU to be at least 39; macOS centrals
  *    negotiate ~185 automatically).
+ *  - Traffic is flow-controlled: one acknowledged notification in flight,
+ *    newer move/scroll deltas merge while waiting for the ack (latest wins).
+ *    Without this the stack's notify queue grows unbounded under load and
+ *    the Mac receives packets seconds-to-minutes old (seen as growing lag
+ *    and cursor drift after the fingers lift).
  */
 class BleServerManager(
     private val context: Context,
@@ -51,6 +61,11 @@ class BleServerManager(
 
     companion object {
         private const val TAG = "BleServerManager"
+        private const val AUTO_RECONNECT_DELAY_MS = 200L
+        private const val MAX_RECONNECT_ATTEMPTS = 5
+
+        /** Flush if the Mac's TX ack never arrives (flaky stacks). */
+        private const val TX_ACK_TIMEOUT_MS = 100L
     }
 
     enum class SessionPhase {
@@ -71,9 +86,35 @@ class BleServerManager(
     private var touchCharacteristic: BluetoothGattCharacteristic? = null
 
     private val connectedDevices = CopyOnWriteArrayList<BluetoothDevice>()
+    private val negotiatedMtu = mutableMapOf<String, Int>()
 
     private val session = PhonePairingSession(identity) { macId -> macStore.find(macId) }
     private val defragmenter = PairingProtocol.Defragmenter()
+
+    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private var reconnectJob: Job? = null
+    private var reconnectAttempts = 0
+    private var wasConnected = false
+    private var hadReadySession = false
+    private var serviceReady = false
+
+    // Flow control: one acknowledged notification in flight at a time. While
+    // waiting for the Mac's ack, newer move/scroll deltas merge (latest wins)
+    // and clicks/gestures queue in order. This keeps the stack's notify queue
+    // empty, so cursor packets can never lag behind real-time input — the
+    // unbounded queue is what produced seconds of lag and post-lift drift.
+    private val txLock = Any()
+    private var txInFlight = false
+    private var txTimeoutJob: Job? = null
+    private val pendingEvents = ArrayDeque<ByteArray>()
+    private var pendingMoveDirty = false
+    private var pendingMoveDx = 0f
+    private var pendingMoveDy = 0f
+    private var pendingMoveFingers = 1
+    private var pendingScrollDirty = false
+    private var pendingScrollDx = 0f
+    private var pendingScrollDy = 0f
+    private var pendingScrollFingers = 2
 
     private val _isAdvertising = MutableStateFlow(false)
     val isAdvertising: StateFlow<Boolean> = _isAdvertising.asStateFlow()
@@ -126,6 +167,9 @@ class BleServerManager(
                     connectedDevices.add(device)
                 }
                 _isConnected.value = true
+                wasConnected = true
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
                 _statusMessage.value = "Connected to ${device.name ?: device.address}"
                 _sessionPhase.value = SessionPhase.NEGOTIATING
                 // A pairing started while offline (scan/PIN before connect)
@@ -141,9 +185,16 @@ class BleServerManager(
                     "Connected to ${connectedDevices.size} device(s)"
                 }
                 if (connectedDevices.isEmpty()) {
+                    resetTxPipeline()
+                    // Check if we should auto-reconnect BEFORE resetting phase
+                    val shouldReconnect = wasConnected && _isRunning.value && hadReadySession
                     _sessionPhase.value = SessionPhase.IDLE
                     _pairingMacName.value = null
                     clearPendingPairing()
+                    // Only auto-reconnect if we had a fully established session
+                    if (shouldReconnect) {
+                        scheduleAutoReconnect()
+                    }
                 }
             }
         }
@@ -199,11 +250,13 @@ class BleServerManager(
             offset: Int,
             value: ByteArray
         ) {
+            Log.d(TAG, "onCharacteristicWriteRequest: device=${device.address}, uuid=${characteristic.uuid}, size=${value.size}, preparedWrite=$preparedWrite")
             if (characteristic.uuid == BleConstants.TOUCH_CHARACTERISTIC_UUID) {
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                 }
                 if (!preparedWrite) {
+                    Log.d(TAG, "handleControlFrame: ${value.size}B: ${value.joinToString("") { "%02x".format(it) }}")
                     handleControlFrame(value)
                 }
             } else if (responseNeeded) {
@@ -215,9 +268,28 @@ class BleServerManager(
             super.onServiceAdded(status, service)
             Log.d(TAG, "onServiceAdded: uuid=${service?.uuid}, status=$status")
             if (status == BluetoothGatt.GATT_SUCCESS && service?.uuid == BleConstants.SERVICE_UUID) {
+                serviceReady = true
                 startAdvertising()
             } else {
                 _statusMessage.value = "Failed to register GATT Service ($status)"
+            }
+        }
+
+        /** Called when the central completes an ATT MTU exchange (API 24+). */
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            negotiatedMtu[device.address] = mtu
+            Log.d(TAG, "onMtuChanged: ${device.address} MTU=$mtu (payload ${mtu - 3}B)")
+        }
+
+        /** The Mac acked the in-flight packet: send the next one, if any. */
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "onNotificationSent: status=$status from ${device.address}")
+            }
+            synchronized(txLock) {
+                txTimeoutJob?.cancel()
+                txInFlight = false
+                pumpTxLocked()
             }
         }
     }
@@ -248,6 +320,13 @@ class BleServerManager(
             return false
         }
         Log.d(TAG, "startServer: opening GATT server (state=$state)")
+
+        // Reset reconnect state for fresh start
+        wasConnected = false
+        hadReadySession = false
+        serviceReady = false
+        reconnectAttempts = 0
+        reconnectJob?.cancel()
 
         gattServer = bluetoothManager?.openGattServer(context, gattServerCallback)
         if (gattServer == null) {
@@ -322,6 +401,11 @@ class BleServerManager(
     @SuppressLint("MissingPermission")
     fun stopServer() {
         try {
+            reconnectJob?.cancel()
+            resetTxPipeline()
+            wasConnected = false
+            hadReadySession = false
+            serviceReady = false
             advertiser?.stopAdvertising(advertiseCallback)
             _isAdvertising.value = false
             gattServer?.close()
@@ -334,6 +418,66 @@ class BleServerManager(
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping BLE Server", e)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun restartServer() {
+        Log.d(TAG, "restartServer: restarting GATT server")
+        _statusMessage.value = "Reconnecting..."
+        stopServer()
+        scope.launch {
+            kotlinx.coroutines.delay(1000)
+            startServer()
+        }
+    }
+
+    private fun scheduleAutoReconnect() {
+        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            Log.w(TAG, "Max reconnect attempts reached, stopping auto-reconnect")
+            _statusMessage.value = "Connection lost. Restart trackpad to reconnect."
+            return
+        }
+
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(AUTO_RECONNECT_DELAY_MS)
+            reconnectAttempts++
+            Log.d(TAG, "Auto-reconnect attempt $reconnectAttempts/$MAX_RECONNECT_ATTEMPTS")
+            _statusMessage.value = "Reconnecting... (attempt $reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)"
+            restartAdvertising()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun restartAdvertising() {
+        if (gattServer == null || !_isRunning.value) {
+            Log.w(TAG, "Cannot restart advertising: server not running")
+            return
+        }
+
+        // Don't restart if already advertising
+        if (_isAdvertising.value) {
+            Log.d(TAG, "Already advertising, skipping restart")
+            return
+        }
+
+        advertiser?.stopAdvertising(advertiseCallback)
+        _isAdvertising.value = false
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setConnectable(true)
+            .setTimeout(0)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+
+        val data = AdvertiseData.Builder()
+            .addServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))
+            .addManufacturerData(0xFFFF, byteArrayOf(0x41, 0x50))
+            .build()
+
+        advertiser?.startAdvertising(settings, data, advertiseCallback)
+        Log.d(TAG, "Advertising restarted for auto-reconnect")
     }
 
     // MARK: - Pairing actions (called from the UI)
@@ -405,13 +549,17 @@ class BleServerManager(
     @SuppressLint("MissingPermission")
     private fun handleControlFrame(frame: ByteArray) {
         val message = defragmenter.feed(frame) ?: return
+        Log.d(TAG, "handleControlFrame: assembled type=0x${message.type.toString(16)} payload=${message.payload.size}B")
         _sessionPhase.value = SessionPhase.NEGOTIATING
         val result = session.onMessage(message.type, message.payload)
+        Log.d(TAG, "handleControlFrame: result has ${result.messages.size} messages and ${result.events.size} events")
 
         for (out in result.messages) {
+            Log.d(TAG, "handleControlFrame: sending response type=0x${out.type.toString(16)}")
             notifyControl(out.type, out.payload)
         }
         for (event in result.events) {
+            Log.d(TAG, "handleControlFrame: event=${event::class.simpleName}")
             when (event) {
                 is PhonePairingSession.Event.MacPaired -> {
                     macStore.add(event.mac)
@@ -419,6 +567,7 @@ class BleServerManager(
                 }
                 is PhonePairingSession.Event.Ready -> {
                     _sessionPhase.value = SessionPhase.READY
+                    hadReadySession = true
                     _statusMessage.value = "Secure session active"
                 }
                 is PhonePairingSession.Event.Failed -> {
@@ -441,14 +590,26 @@ class BleServerManager(
         }
     }
 
-    // MARK: - Gesture traffic (encrypted)
+    // MARK: - Gesture traffic (encrypted, flow-controlled)
 
     fun sendMove(dx: Float, dy: Float, fingerCount: Int = 1) {
-        sendPacket(headerBuffer(BleConstants.PACKET_TYPE_MOVE, fingerCount, dx, dy).array())
+        synchronized(txLock) {
+            pendingMoveDx += dx
+            pendingMoveDy += dy
+            pendingMoveFingers = fingerCount
+            pendingMoveDirty = true
+            pumpTxLocked()
+        }
     }
 
     fun sendScroll(dx: Float, dy: Float, fingerCount: Int = 2) {
-        sendPacket(headerBuffer(BleConstants.PACKET_TYPE_SCROLL, fingerCount, dx, dy).array())
+        synchronized(txLock) {
+            pendingScrollDx += dx
+            pendingScrollDy += dy
+            pendingScrollFingers = fingerCount
+            pendingScrollDirty = true
+            pumpTxLocked()
+        }
     }
 
     fun sendClick(button: Int, pressed: Boolean) {
@@ -462,7 +623,10 @@ class BleServerManager(
             position(4)
             putInt(currentTimestamp())
         }
-        sendPacket(packet)
+        synchronized(txLock) {
+            pendingEvents.addLast(packet)
+            pumpTxLocked()
+        }
     }
 
     /** Gesture event (PROTOCOL.md §8, packet 0x04): action, origin, direction. */
@@ -478,16 +642,107 @@ class BleServerManager(
             position(5)
             putInt(currentTimestamp())
         }
-        sendPacket(packet)
+        synchronized(txLock) {
+            pendingEvents.addLast(packet)
+            pumpTxLocked()
+        }
     }
 
-    private fun sendPacket(v1Packet: ByteArray) {
-        if (connectedDevices.isEmpty()) return
-        val frame = session.encryptV1(v1Packet) ?: run {
-            // No secure session yet: silently drop traffic (UI shows the state).
+    /** Must hold [txLock]. Sends at most one packet: if one is already
+     *  un-acked the new state simply waits in the pending buffers. */
+    private fun pumpTxLocked() {
+        if (txInFlight) return
+        if (connectedDevices.isEmpty() || !session.isReady) {
+            resetTxDeltasLocked()
             return
         }
-        notifyRaw(frame)
+        val packet: ByteArray = when {
+            pendingEvents.isNotEmpty() -> pendingEvents.removeFirst()
+            pendingMoveDirty -> {
+                pendingMoveDirty = false
+                val p = headerBuffer(BleConstants.PACKET_TYPE_MOVE, pendingMoveFingers, pendingMoveDx, pendingMoveDy).array()
+                resetMoveDeltaLocked()
+                p
+            }
+            pendingScrollDirty -> {
+                pendingScrollDirty = false
+                val p = headerBuffer(BleConstants.PACKET_TYPE_SCROLL, pendingScrollFingers, pendingScrollDx, pendingScrollDy).array()
+                resetScrollDeltaLocked()
+                p
+            }
+            else -> return
+        }
+        txInFlight = true
+        armTxTimeout()
+        sendAcked(session.encryptV1(packet) ?: run {
+            txInFlight = false
+            return
+        })
+    }
+
+    /** Safety valve: if the ack never fires, keep the pipeline moving. */
+    private fun armTxTimeout() {
+        txTimeoutJob?.cancel()
+        txTimeoutJob = scope.launch {
+            delay(TX_ACK_TIMEOUT_MS)
+            synchronized(txLock) {
+                if (txInFlight) {
+                    Log.w(TAG, "TX ack timeout after ${TX_ACK_TIMEOUT_MS}ms — flushing pipeline")
+                    txInFlight = false
+                    pumpTxLocked()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun sendAcked(frame: ByteArray) {
+        val char = touchCharacteristic ?: return
+        val server = gattServer ?: return
+        for (device in connectedDevices) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val status = server.notifyCharacteristicChanged(device, char, true, frame)
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "acked notify failed (${frame.size}B): status=$status")
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                char.value = frame
+                @Suppress("DEPRECATION")
+                val sent = server.notifyCharacteristicChanged(device, char, true)
+                if (!sent) {
+                    Log.w(TAG, "acked notify failed (${frame.size}B)")
+                }
+            }
+        }
+    }
+
+    /** Drops any in-flight state — called on disconnect / server stop. */
+    private fun resetTxPipeline() {
+        synchronized(txLock) {
+            txTimeoutJob?.cancel()
+            txTimeoutJob = null
+            txInFlight = false
+            pendingEvents.clear()
+            resetTxDeltasLocked()
+        }
+    }
+
+    private fun resetTxDeltasLocked() {
+        resetMoveDeltaLocked()
+        resetScrollDeltaLocked()
+    }
+
+    private fun resetMoveDeltaLocked() {
+        pendingMoveDx = 0f
+        pendingMoveDy = 0f
+        pendingMoveFingers = 1
+    }
+
+    private fun resetScrollDeltaLocked() {
+        pendingScrollDx = 0f
+        pendingScrollDy = 0f
+        pendingScrollFingers = 2
     }
 
     private fun headerBuffer(type: Byte, fingerCount: Int, dx: Float, dy: Float): ByteBuffer =

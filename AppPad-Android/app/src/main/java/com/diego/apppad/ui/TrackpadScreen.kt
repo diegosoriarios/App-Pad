@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.diego.apppad.ble.BleConstants
 import com.diego.apppad.ble.BleServerManager
 import com.diego.apppad.gesture.GestureAction
+import com.diego.apppad.gesture.GestureDirection
 import com.diego.apppad.gesture.GestureEvent
 import com.diego.apppad.gesture.TouchPoint
 import com.diego.apppad.gesture.TouchStateMachine
@@ -49,6 +50,42 @@ import android.os.SystemClock
 
 private val TrackpadBackground = Color(0xFF09090A)
 private val ChipBackground = Color(0xFF1E1E22)
+
+private fun transformDelta(dx: Float, dy: Float, landscapeMode: Boolean, invertRotation: Boolean): Pair<Float, Float> {
+    return when {
+        landscapeMode && !invertRotation -> -dy to dx
+        landscapeMode && invertRotation -> dy to -dx
+        !landscapeMode && invertRotation -> -dx to -dy
+        else -> dx to dy
+    }
+}
+
+private fun transformDirection(direction: Int, landscapeMode: Boolean, invertRotation: Boolean): Int {
+    return when {
+        landscapeMode && !invertRotation -> when (direction) {
+            GestureDirection.UP -> GestureDirection.LEFT
+            GestureDirection.LEFT -> GestureDirection.DOWN
+            GestureDirection.DOWN -> GestureDirection.RIGHT
+            GestureDirection.RIGHT -> GestureDirection.UP
+            else -> direction
+        }
+        landscapeMode && invertRotation -> when (direction) {
+            GestureDirection.UP -> GestureDirection.RIGHT
+            GestureDirection.RIGHT -> GestureDirection.DOWN
+            GestureDirection.DOWN -> GestureDirection.LEFT
+            GestureDirection.LEFT -> GestureDirection.UP
+            else -> direction
+        }
+        !landscapeMode && invertRotation -> when (direction) {
+            GestureDirection.UP -> GestureDirection.DOWN
+            GestureDirection.DOWN -> GestureDirection.UP
+            GestureDirection.LEFT -> GestureDirection.RIGHT
+            GestureDirection.RIGHT -> GestureDirection.LEFT
+            else -> direction
+        }
+        else -> direction
+    }
+}
 
 @Composable
 fun TrackpadScreen(
@@ -66,6 +103,8 @@ fun TrackpadScreen(
     val naturalScroll = settings.naturalScroll
     val hapticsEnabled = settings.hapticsEnabled
     val hapticIntensity = settings.hapticIntensity
+    val landscapeMode = settings.landscapeMode
+    val invertRotation = settings.invertRotation
 
     val view = LocalView.current
     LaunchedEffect(view) { hapticPlayer.attachView(view) }
@@ -83,13 +122,15 @@ fun TrackpadScreen(
         machine.threeFingerDragEnabled = gestureSettings.threeFingerDrag
         for (event in events) {
             when (event) {
-                is GestureEvent.Move ->
-                    bleServerManager.sendMove(event.dx, event.dy, event.fingerCount)
+                is GestureEvent.Move -> {
+                    val (dx, dy) = transformDelta(event.dx, event.dy, landscapeMode, invertRotation)
+                    bleServerManager.sendMove(dx, dy, event.fingerCount)
+                }
 
                 is GestureEvent.Scroll -> {
-                    // Read at invocation time so toggles apply without re-capturing
                     val sign = if (settings.naturalScroll) -1f else 1f
-                    bleServerManager.sendScroll(event.dx * sign, event.dy * sign)
+                    val (dx, dy) = transformDelta(event.dx, event.dy, landscapeMode, invertRotation)
+                    bleServerManager.sendScroll(dx * sign, dy * sign)
                 }
 
                 is GestureEvent.Click -> {
@@ -109,9 +150,10 @@ fun TrackpadScreen(
                 }
 
                 is GestureEvent.Swipe -> {
-                    val action = gestureSettings.action(event.origin, event.direction)
+                    val transformedDirection = transformDirection(event.direction, landscapeMode, invertRotation)
+                    val action = gestureSettings.action(event.origin, transformedDirection)
                     if (action != GestureAction.DISABLED) {
-                        bleServerManager.sendGesture(action.code, event.origin, event.direction)
+                        bleServerManager.sendGesture(action.code, event.origin, transformedDirection)
                         hapticPlayer.tick()
                     }
                 }
@@ -193,18 +235,35 @@ fun TrackpadScreen(
                         )
                         // Full stop/start: disconnecting also stops advertising,
                         // otherwise the Mac would auto-reconnect within seconds.
-                        TextButton(
-                            onClick = {
-                                if (isRunning) bleServerManager.stopServer()
-                                else bleServerManager.startServer()
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = if (isRunning) "Disconnect" else "Start trackpad",
-                                color = if (isRunning) Color(0xFFFF453A) else Color(0xFF0A84FF),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            TextButton(
+                                onClick = {
+                                    if (isRunning) bleServerManager.stopServer()
+                                    else bleServerManager.startServer()
+                                }
+                            ) {
+                                Text(
+                                    text = if (isRunning) "Disconnect" else "Start trackpad",
+                                    color = if (isRunning) Color(0xFFFF453A) else Color(0xFF0A84FF),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (isConnected) {
+                                TextButton(
+                                    onClick = { bleServerManager.restartServer() }
+                                ) {
+                                    Text(
+                                        text = "Reconnect",
+                                        color = Color(0xFFFFB74D),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -252,6 +311,28 @@ fun TrackpadScreen(
                             Switch(
                                 checked = hapticsEnabled,
                                 onCheckedChange = { settings.hapticsEnabled = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = Color(0xFF4CAF50),
+                                    uncheckedTrackColor = Color(0xFF3A3A3E)
+                                )
+                            )
+                        }
+                        Column {
+                            Text(text = "Landscape", color = Color.White, fontSize = 12.sp)
+                            Switch(
+                                checked = landscapeMode,
+                                onCheckedChange = { settings.landscapeMode = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = Color(0xFF4CAF50),
+                                    uncheckedTrackColor = Color(0xFF3A3A3E)
+                                )
+                            )
+                        }
+                        Column {
+                            Text(text = "Invert", color = Color.White, fontSize = 12.sp)
+                            Switch(
+                                checked = invertRotation,
+                                onCheckedChange = { settings.invertRotation = it },
                                 colors = SwitchDefaults.colors(
                                     checkedTrackColor = Color(0xFF4CAF50),
                                     uncheckedTrackColor = Color(0xFF3A3A3E)

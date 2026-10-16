@@ -144,15 +144,26 @@ object PairingProtocol {
         private val buffers = HashMap<Byte, ByteArray>()
 
         fun feed(frame: ByteArray): Message? {
-            if (frame.size < 2) return null
+            if (frame.size < 2) {
+                android.util.Log.d("Defragmenter", "feed: frame too small (${frame.size}B)")
+                return null
+            }
             val type = frame[0]
             val ctrl = frame[1].toInt() and 0xFF
             val isLast = ctrl and 0x80 != 0
             val length = ctrl and 0x7F
-            if (frame.size != length + 2) return null
+            if (frame.size != length + 2) {
+                android.util.Log.d("Defragmenter", "feed: size mismatch (frame=${frame.size}, expected=${length + 2})")
+                return null
+            }
+            android.util.Log.d("Defragmenter", "feed: type=0x${type.toString(16)}, ctrl=0x${ctrl.toString(16)}, isLast=$isLast, length=$length")
             buffers[type] = (buffers[type] ?: ByteArray(0)) + frame.copyOfRange(2, frame.size)
-            if (!isLast) return null
+            if (!isLast) {
+                android.util.Log.d("Defragmenter", "feed: not last chunk, accumulated ${buffers[type]?.size ?: 0}B for type 0x${type.toString(16)}")
+                return null
+            }
             val payload = buffers.remove(type) ?: ByteArray(0)
+            android.util.Log.d("Defragmenter", "feed: assembled message type=0x${type.toString(16)}, payload=${payload.size}B")
             return Message(type, payload)
         }
 

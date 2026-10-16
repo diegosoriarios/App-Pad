@@ -66,6 +66,13 @@ class BleServerManager(
 
         /** Flush if the Mac's TX ack never arrives (flaky stacks). */
         private const val TX_ACK_TIMEOUT_MS = 100L
+
+        /** Connect->drop cycles shorter than this hint at a bond mismatch. */
+        private const val RAPID_DROP_WINDOW_MS = 2000L
+        private const val RAPID_DROPS_FOR_HINT = 3
+
+        /** Consecutive TX timeouts before warning about a degraded link. */
+        private const val DEGRADED_LINK_TX_TIMEOUTS = 5
     }
 
     enum class SessionPhase {
@@ -115,6 +122,10 @@ class BleServerManager(
     private var pendingScrollDx = 0f
     private var pendingScrollDy = 0f
     private var pendingScrollFingers = 2
+
+    private var connectedAtUptime = 0L
+    private var rapidDropCount = 0
+    private var consecutiveTxTimeouts = 0
 
     private val _isAdvertising = MutableStateFlow(false)
     val isAdvertising: StateFlow<Boolean> = _isAdvertising.asStateFlow()
@@ -166,6 +177,7 @@ class BleServerManager(
                 if (!connectedDevices.contains(device)) {
                     connectedDevices.add(device)
                 }
+                connectedAtUptime = SystemClock.uptimeMillis()
                 _isConnected.value = true
                 wasConnected = true
                 reconnectAttempts = 0
@@ -186,6 +198,7 @@ class BleServerManager(
                 }
                 if (connectedDevices.isEmpty()) {
                     resetTxPipeline()
+                    noteDisconnectDuration()
                     // Check if we should auto-reconnect BEFORE resetting phase
                     val shouldReconnect = wasConnected && _isRunning.value && hadReadySession
                     _sessionPhase.value = SessionPhase.IDLE
@@ -287,10 +300,29 @@ class BleServerManager(
                 Log.w(TAG, "onNotificationSent: status=$status from ${device.address}")
             }
             synchronized(txLock) {
+                if (consecutiveTxTimeouts >= DEGRADED_LINK_TX_TIMEOUTS) {
+                    _statusMessage.value = "Secure session active"
+                }
+                consecutiveTxTimeouts = 0
                 txTimeoutJob?.cancel()
                 txInFlight = false
                 pumpTxLocked()
             }
+        }
+    }
+
+    /** Connect->drop cycles under [RAPID_DROP_WINDOW_MS] ms in a row point
+     *  at a system-bond mismatch (e.g. the Mac and phone got paired as audio
+     *  devices, then unpaired on one side only). Surface the fix in the UI. */
+    private fun noteDisconnectDuration() {
+        val sessionMs = SystemClock.uptimeMillis() - connectedAtUptime
+        if (sessionMs in 0 until RAPID_DROP_WINDOW_MS) {
+            rapidDropCount++
+            if (rapidDropCount == RAPID_DROPS_FOR_HINT) {
+                _statusMessage.value = "Bluetooth pairing mismatch — forget the Mac on this phone AND the phone on the Mac, then restart both apps"
+            }
+        } else {
+            rapidDropCount = 0
         }
     }
 
@@ -688,6 +720,10 @@ class BleServerManager(
             synchronized(txLock) {
                 if (txInFlight) {
                     Log.w(TAG, "TX ack timeout after ${TX_ACK_TIMEOUT_MS}ms — flushing pipeline")
+                    consecutiveTxTimeouts++
+                    if (consecutiveTxTimeouts == DEGRADED_LINK_TX_TIMEOUTS) {
+                        _statusMessage.value = "LE link degraded — check the Bluetooth pairing between this phone and the Mac"
+                    }
                     txInFlight = false
                     pumpTxLocked()
                 }
@@ -723,6 +759,7 @@ class BleServerManager(
             txTimeoutJob?.cancel()
             txTimeoutJob = null
             txInFlight = false
+            consecutiveTxTimeouts = 0
             pendingEvents.clear()
             resetTxDeltasLocked()
         }

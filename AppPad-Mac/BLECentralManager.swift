@@ -55,6 +55,17 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
     private var initialAndroidTimestamp: UInt32?
     private var initialMacTime: TimeInterval?
 
+    // Pairing-mismatch detector: a system-bond mismatch shows up as rapid
+    // connect->drop cycles before any GATT traffic happens. 3+ connects
+    // within 30s surfaces the fix instead of a generic status. The flag
+    // clears when a session reaches READY (proving pairing is healthy).
+    private var recentConnectTimes: [TimeInterval] = []
+    private var pairingMismatchDetected = false
+
+    private var pairingMismatchHint: String {
+        "Pairing mismatch — forget the phone in System Settings > Bluetooth AND forget this Mac on the phone, then restart both apps"
+    }
+
     init(cursorInjector: CursorInjector, identity: MacIdentity, deviceStore: TrustedDeviceStore) {
         self.cursorInjector = cursorInjector
         self.identity = identity
@@ -127,6 +138,8 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
             case .ready(let keys):
                 inboundCipher = .sender(for: keys, fromAndroid: true)
                 pairingPhase = .ready
+                pairingMismatchDetected = false
+                recentConnectTimes.removeAll()
                 connectionStatus = "AirPad Ready (encrypted)"
             case .failed(let reason):
                 pairingPhase = .failed(reason)
@@ -224,15 +237,25 @@ final class BLECentralManager: NSObject, ObservableObject, CBCentralManagerDeleg
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        connectionStatus = "Connected. Discovering Services..."
+        noteConnectForMismatchDetection()
+        connectionStatus = pairingMismatchDetected ? pairingMismatchHint : "Connected. Discovering Services..."
         isConnected = true
         handshakeStarted = false
         peripheral.discoverServices([BLECentralManager.serviceUUID])
     }
 
+    private func noteConnectForMismatchDetection() {
+        let now = ProcessInfo.processInfo.systemUptime
+        recentConnectTimes.append(now)
+        recentConnectTimes.removeAll { now - $0 > 30 }
+        if recentConnectTimes.count >= 3 {
+            pairingMismatchDetected = true
+        }
+    }
+
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         isConnected = false
-        connectionStatus = "Disconnected. Rescanning..."
+        connectionStatus = pairingMismatchDetected ? pairingMismatchHint : "Disconnected. Rescanning..."
         cursorInjector.resetState()
         targetPeripheral = nil
         touchCharacteristic = nil
